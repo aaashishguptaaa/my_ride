@@ -1,33 +1,15 @@
-import { auth } from "@/auth";
-import connectDb from "@/lib/db";
-import User from "@/models/user.model";
+import { requireAuthUser } from "@/lib/authGuard";
 
-export async function GET(req:Request) {
+export async function GET() {
     try {
-        await connectDb()
-        const session=await auth()
-        if(!session || !session.user){
-            return Response.json(
-                {message:"user is not authenticated"},
-                {status:400}
-            )
-        }
-        const user=await User.findOne({email:session.user.email})
-        if(!user){
-             return Response.json(
-                {message:"user not found!"},
-                {status:400}
-            )
-        }
-
-         return Response.json(
-                user,
-                {status:200}
-            )
+        const authRes = await requireAuthUser();
+        if (authRes.errorResponse) return authRes.errorResponse;
+        return Response.json(authRes.user, { status: 200 });
     } catch (error) {
-         return Response.json(
-                {message:`get me error ${error}`},
-                {status:500}
-            )
+        console.error("get me error:", error);
+        return Response.json(
+            { message: "Failed to fetch user profile" },
+            { status: 500 }
+        );
     }
 }

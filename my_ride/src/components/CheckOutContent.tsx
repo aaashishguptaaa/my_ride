@@ -165,7 +165,7 @@ function CheckOutContent() {
         paymentObject.open()
 
       } else {
-        const { data } = await axios.get(`/api/booking/${booking._id}/confirm`)
+        const { data } = await axios.post(`/api/booking/${booking._id}/confirm`)
         setLoading(false)
         if (data.success) {
           setStatus("confirmed")
@@ -192,7 +192,7 @@ function CheckOutContent() {
 
   const handleCancel = async () => {
     try {
-      const { data } = await axios.get(`/api/booking/${booking._id}/cancel`)
+      const { data } = await axios.post(`/api/booking/${booking._id}/cancel`)
      setStatus("idle")
     } catch (error) {
       console.log(error)
@@ -304,7 +304,7 @@ function CheckOutContent() {
                   className="flex items-baseline gap-1"
                 >
                   <span className='text-zinc-400 text-lg font-black'><IndianRupee /></span>
-                  <span className='text-zinc-900 text-5xl font-black tracking-tight leading-none'>{fare}</span>
+                  <span className='text-zinc-900 text-5xl font-black tracking-tight leading-none'>{booking?.fare ?? fare}</span>
                 </motion.div>
               </div>
 

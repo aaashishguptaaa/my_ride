@@ -21,22 +21,28 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
     },
   },
  async authorize(credentials, request) {
-      if(!credentials.email || !credentials.password){
+      if(typeof credentials?.email !== "string" || typeof credentials?.password !== "string"){
         throw Error("missing credentials")
       }
-      const email=credentials.email;
-      const password=credentials.password as string
+      const email = credentials.email.toLowerCase().trim();
+      const password = credentials.password;
+      if(!email || !password){
+        throw Error("missing credentials")
+      }
       await connectDb()
       const user=await User.findOne({email})
-      if(!user){
-        throw Error("user doesn't exist!")
+      if(!user || !user.password){
+        throw Error("Invalid email or password")
       }
       const isMatch=await bcrypt.compare(password,user.password)
       if(!isMatch){
-         throw Error("incorrect Password")
+         throw Error("Invalid email or password")
+      }
+      if(!user.isEmailVerified){
+        throw Error("Please verify your email before logging in")
       }
       return {
-        id:user._id,
+        id:user._id.toString(),
         name:user.name,
         email:user.email,
         role:user.role
@@ -51,14 +57,34 @@ Google({
   callbacks:{
     async signIn({user,account}){
       if(account?.provider=="google"){
+        if(!user.email) return false
         await connectDb()
-        let dbUser=await User.findOne({email:user.email})
+        const normalizedEmail = user.email.toLowerCase().trim()
+        let dbUser=await User.findOne({email:normalizedEmail})
         if(!dbUser){
             dbUser = await User.create({
                 name:user.name,
-                email:user.email,
-                role: "user"
+                email:normalizedEmail,
+                role: "user",
+                isEmailVerified: true
             })
+        } else if (!dbUser.isEmailVerified) {
+            // Clear any pending unverified password/OTP so an attacker's pending credentials
+            // cannot be activated when the true mailbox owner signs in with Google.
+            await User.updateOne(
+                { _id: dbUser._id },
+                {
+                    $set: { isEmailVerified: true, otpAttempts: 0, resetOtpAttempts: 0 },
+                    $unset: {
+                        password: 1,
+                        otp: 1,
+                        otpExpiresAt: 1,
+                        resetOtp: 1,
+                        resetOtpExpiresAt: 1
+                    }
+                }
+            )
+            dbUser.isEmailVerified = true
         }
     
         user.id=dbUser._id.toString()
@@ -108,6 +134,15 @@ Google({
   session:{
     strategy:"jwt",
     maxAge:10*24*60*60
+  },
+  logger:{
+    error(error) {
+      if (error?.name === "JWTSessionError") {
+        console.warn("[auth] Stale or unreadable session cookie ignored; user must sign in again.")
+        return
+      }
+      console.error("[auth][error]", error)
+    }
   },
   secret:process.env.AUTH_SECRET
 })

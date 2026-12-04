@@ -1,57 +1,45 @@
-import { auth } from "@/auth";
-import connectDb from "@/lib/db";
+import { requireRole } from "@/lib/authGuard";
 import Booking from "@/models/booking.model";
-import User from "@/models/user.model";
-import { object } from "motion/react-client";
 import { NextResponse } from "next/server";
 
 export async function GET() {
     try {
-        await connectDb()
-         const session=await auth()
-         const driver=await User.findOne({email:session?.user?.email})
-        const sevenDaysAgo=new Date()
-        sevenDaysAgo.setDate(sevenDaysAgo.getDate()-7)
+        const authRes = await requireRole(["partner"]);
+        if (authRes.errorResponse) return authRes.errorResponse;
+        const driver = authRes.user;
 
-        const bookings=await Booking.find({
-         driver:driver._id,
-          paymentStatus:"paid",
-          createdAt:{$gte:sevenDaysAgo}
-        }).select("partnerAmount createdAt")
+        const sevenDaysAgo = new Date();
+        sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
 
-       let earningMap:Record<string,number>={}
+        const bookings = await Booking.find({
+            driver: driver._id,
+            paymentStatus: "paid",
+            createdAt: { $gte: sevenDaysAgo }
+        }).select("partnerAmount createdAt").lean();
 
-       bookings.forEach(b => {
-        const date=new Date(b.createdAt).toLocaleDateString("en-IN",{
-            day:"2-digit",
-            month:"short"
-        })
+        const earningMap: Record<string, number> = {};
 
-        if(!earningMap[date]){
-            earningMap[date]=0
-        }
+        bookings.forEach(b => {
+            if (!b.createdAt) return;
+            const date = new Date(b.createdAt).toLocaleDateString("en-IN", {
+                day: "2-digit",
+                month: "short"
+            });
 
-        earningMap[date]=earningMap[date]+b.partnerAmount || 0
+            earningMap[date] = (earningMap[date] || 0) + (b.partnerAmount || 0);
+        });
 
+        const earnings = Object.entries(earningMap).map(([date, earnings]) => ({
+            date,
+            earnings
+        }));
 
-       });
-
-
-       const earnings=Object.entries(earningMap).map(([date,earnings])=>(
-        {
-            date,earnings
-        }
-       ))
-
-       return NextResponse.json(
-       earnings,
-       {status:200}
-       )
-
+        return NextResponse.json(earnings, { status: 200 });
     } catch (error) {
-          return NextResponse.json(
-       {message:"partner earning error"},
-       {status:500}
-       )
+        console.error("partner earning error:", error);
+        return NextResponse.json(
+            { message: "Failed to fetch partner earnings" },
+            { status: 500 }
+        );
     }
 }

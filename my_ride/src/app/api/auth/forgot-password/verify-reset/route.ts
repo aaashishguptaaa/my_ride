@@ -1,11 +1,27 @@
 import connectDb from "@/lib/db";
+import { checkRateLimit, getClientIp } from "@/lib/rateLimit";
+import { timingSafeEqualStr } from "@/lib/security";
 import User from "@/models/user.model";
 import bcrypt from "bcryptjs";
 import { NextRequest, NextResponse } from "next/server";
 
+const MAX_OTP_ATTEMPTS = 5;
+
 export async function POST(req: NextRequest) {
     try {
-        const { email, otp, newPassword } = await req.json();
+        const ip = getClientIp(req);
+        const rl = checkRateLimit(`forgot-verify:${ip}`, 10, 15 * 60 * 1000);
+        if (!rl.allowed) {
+            return NextResponse.json(
+                { message: "Too many verification attempts. Please try again later." },
+                { status: 429, headers: { "Retry-After": String(rl.retryAfterSec) } }
+            );
+        }
+
+        const body = await req.json();
+        const email = typeof body?.email === "string" ? body.email.toLowerCase().trim() : "";
+        const otp = typeof body?.otp === "string" ? body.otp.trim() : "";
+        const newPassword = typeof body?.newPassword === "string" ? body.newPassword : "";
 
         if (!email || !otp || !newPassword) {
             return NextResponse.json(
@@ -14,61 +30,115 @@ export async function POST(req: NextRequest) {
             );
         }
 
-        if (newPassword.length < 6) {
+        const passwordBytes = Buffer.byteLength(newPassword, "utf8");
+        if (newPassword.length < 6 || passwordBytes > 72) {
             return NextResponse.json(
-                { message: "New password must be at least 6 characters long." },
+                { message: "New password must be at least 6 characters and at most 72 bytes." },
                 { status: 400 }
             );
         }
 
         await connectDb();
-        const normalizedEmail = email.toLowerCase().trim();
+        const now = new Date();
 
-        // O(1) query with lean field projection (only fetch otp and expiry)
-        const user = await User.findOne({ email: normalizedEmail })
-            .select("_id otp otpExpiresAt")
-            .lean();
+        // Atomically claim one attempt only on dedicated resetOtp fields
+        const preUser = await User.findOneAndUpdate(
+            {
+                email,
+                resetOtp: { $exists: true, $ne: "" },
+                resetOtpExpiresAt: { $gt: now },
+                $or: [
+                    { resetOtpAttempts: { $lt: MAX_OTP_ATTEMPTS } },
+                    { resetOtpAttempts: { $exists: false } },
+                    { resetOtpAttempts: null }
+                ]
+            },
+            { $inc: { resetOtpAttempts: 1 } },
+            { new: false, projection: { _id: 1, resetOtp: 1, resetOtpExpiresAt: 1, resetOtpAttempts: 1 } }
+        ).lean();
 
-        if (!user) {
+        if (!preUser) {
+            const current = await User.findOne({ email })
+                .select("_id resetOtp resetOtpExpiresAt resetOtpAttempts")
+                .lean();
+
+            // Do not clear if 5th attempt may be hashing in flight; only clear expired codes safely
+            if (current?.resetOtp && (!current.resetOtpExpiresAt || new Date(current.resetOtpExpiresAt) <= now)) {
+                await User.updateOne(
+                    {
+                        _id: current._id,
+                        resetOtp: current.resetOtp,
+                        $or: [
+                            { resetOtpExpiresAt: { $lte: now } },
+                            { resetOtpExpiresAt: { $exists: false } },
+                            { resetOtpExpiresAt: null }
+                        ]
+                    },
+                    { $set: { resetOtpAttempts: 0 }, $unset: { resetOtp: 1, resetOtpExpiresAt: 1 } }
+                );
+            }
+
+            if (current && (current.resetOtpAttempts ?? 0) >= MAX_OTP_ATTEMPTS) {
+                return NextResponse.json(
+                    { message: "Too many incorrect attempts. Please request a new OTP." },
+                    { status: 429 }
+                );
+            }
+
             return NextResponse.json(
-                { message: "No account found with this email." },
-                { status: 404 }
-            );
-        }
-
-        if (!user.otp || user.otp !== String(otp).trim()) {
-            return NextResponse.json(
-                { message: "Invalid verification code. Please check and try again." },
+                { message: "Invalid or expired verification code. Please request a new OTP." },
                 { status: 400 }
             );
         }
 
-        if (!user.otpExpiresAt || new Date(user.otpExpiresAt).getTime() < Date.now()) {
+        if (!preUser.resetOtp || !timingSafeEqualStr(preUser.resetOtp.trim(), otp)) {
+            if ((preUser.resetOtpAttempts ?? 0) + 1 >= MAX_OTP_ATTEMPTS) {
+                await User.updateOne(
+                    { _id: preUser._id, resetOtp: preUser.resetOtp },
+                    { $unset: { resetOtp: 1, resetOtpExpiresAt: 1 } }
+                );
+                return NextResponse.json(
+                    { message: "Too many incorrect attempts. Please request a new OTP." },
+                    { status: 429 }
+                );
+            }
             return NextResponse.json(
-                { message: "Verification code has expired. Please request a new OTP." },
+                { message: "Invalid or expired verification code. Please request a new OTP." },
                 { status: 400 }
             );
         }
 
-        // Hash the new password
         const hashedPassword = await bcrypt.hash(newPassword, 10);
 
-        // Atomic update and field unsets (clears OTP from memory and disk)
-        await User.updateOne(
-            { _id: user._id },
+        // Also clear any pending signup OTP when password reset succeeds
+        const updated = await User.updateOne(
+            {
+                _id: preUser._id,
+                resetOtp: preUser.resetOtp,
+                resetOtpExpiresAt: { $gt: new Date() }
+            },
             {
                 $set: {
                     password: hashedPassword,
-                    isEmailVerified: true
+                    isEmailVerified: true,
+                    otpAttempts: 0,
+                    resetOtpAttempts: 0
                 },
                 $unset: {
                     otp: 1,
-                    otpExpiresAt: 1
+                    otpExpiresAt: 1,
+                    resetOtp: 1,
+                    resetOtpExpiresAt: 1
                 }
             }
         );
 
-        console.log(`[AUTH] Password successfully reset for user [${normalizedEmail}]`);
+        if (updated.modifiedCount === 0) {
+            return NextResponse.json(
+                { message: "Invalid or expired verification code. Please request a new OTP." },
+                { status: 400 }
+            );
+        }
 
         return NextResponse.json({
             success: true,
@@ -78,7 +148,7 @@ export async function POST(req: NextRequest) {
     } catch (error: any) {
         console.error("Error in forgot-password/verify-reset:", error);
         return NextResponse.json(
-            { message: error?.message || "Internal server error. Please try again." },
+            { message: "Internal server error. Please try again." },
             { status: 500 }
         );
     }

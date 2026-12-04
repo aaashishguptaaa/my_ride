@@ -1,77 +1,76 @@
-import { auth } from "@/auth"
-import connectDb from "@/lib/db"
-import PartnerBank from "@/models/partnerBank.model"
-import PartnerDocs from "@/models/partnerDocs.model"
-import User from "@/models/user.model"
+import { isValidObjectId, requireRole } from "@/lib/authGuard";
+import PartnerBank from "@/models/partnerBank.model";
+import PartnerDocs from "@/models/partnerDocs.model";
+import User from "@/models/user.model";
+import mongoose from "mongoose";
+import { NextRequest } from "next/server";
 
-import { NextRequest } from "next/server"
-
-export async function GET( 
+export async function POST(
     req: NextRequest,
-    context: { params: Promise<{ id: string }>}) {
+    context: { params: Promise<{ id: string }> }
+) {
+    let dbSession: mongoose.ClientSession | null = null;
+    try {
+        const authRes = await requireRole(["admin"]);
+        if (authRes.errorResponse) return authRes.errorResponse;
 
-        try {
-        await connectDb()
-        const session = await auth()
-        if (!session || !session.user?.email) {
-            return Response.json({ message: "unauthorized" }, { status: 401 })
+        const partnerId = (await context.params).id;
+        if (!isValidObjectId(partnerId)) {
+            return Response.json({ message: "Invalid partner ID" }, { status: 400 });
         }
 
-        let role = session.user.role
-        if (role !== "admin") {
-            const dbUser = await User.findOne({ email: session.user.email })
-            if (dbUser) role = dbUser.role
-        }
+        dbSession = await mongoose.startSession();
+        const session = dbSession;
 
-        if (role !== "admin") {
-            return Response.json({ message: "unauthorized" }, { status: 403 })
-        }
-        const partnerId=(await context.params).id
-        const partner=await User.findById(partnerId)
+        const outcome = await session.withTransaction(
+            async (): Promise<{ status: number; body: Record<string, unknown> }> => {
+                const partner = await User.findById(partnerId).session(session);
+                if (!partner || partner.role !== "partner") {
+                    return { status: 404, body: { message: "Partner not found" } };
+                }
 
-        if(!partner || partner.role!=="partner"){
-            return Response.json(
-                {message:"partner not found"},
-                {status:400}
-            )
-        }
+                if (partner.partnerStatus === "approved") {
+                    return { status: 400, body: { message: "Partner already approved" } };
+                }
 
-        if(partner.partnerStatus==="approved"){
-             return Response.json(
-                {message:"partner already Approved"},
-                {status:400}
-            )
-        }
+                const partnerDocs = await PartnerDocs.findOne({ owner: partner._id }).session(session);
+                const partnerBank = await PartnerBank.findOne({ owner: partner._id }).session(session);
 
-        const partnerDocs=await PartnerDocs.findOne({owner:partner._id})
-        const partnerBank=await PartnerBank.findOne({owner:partner._id})
+                if (!partnerDocs || !partnerBank) {
+                    return {
+                        status: 400,
+                        body: { message: "Partner did not complete onboarding steps" }
+                    };
+                }
 
-        if(!partnerDocs || !partnerBank){
-            return Response.json(
-                {message:"partner did not complete on boarding steps"},
-                {status:400}
-            )
-        }
+                partner.partnerStatus = "approved";
+                partner.videoKycStatus = "pending";
+                partner.partnerOnBoardingSteps = 4;
+                await partner.save({ session });
 
-        partner.partnerStatus="approved"
-        partner.videoKycStatus="pending"
-        partner.partnerOnBoardingSteps=4
-        await partner.save()
-        partnerDocs.status="approved"
-        await partnerDocs.save()
-        partnerBank.status="verified"
-        await partnerBank.save()
+                partnerDocs.status = "approved";
+                await partnerDocs.save({ session });
 
+                partnerBank.status = "verified";
+                await partnerBank.save({ session });
+
+                return {
+                    status: 200,
+                    body: { message: "Partner approved successfully" }
+                };
+            }
+        );
+
+        return Response.json(outcome.body, { status: outcome.status });
+    } catch (error) {
+        console.error("partner approved error:", error);
         return Response.json(
-           { message:"partner approved successfully"},{status:200}
-        )
-
-        } catch (error) {
-            console.log(error)
-           return Response.json(
-           { message:`partner approved error ${error}`},{status:500}
-        ) 
+            { message: "Failed to approve partner" },
+            { status: 500 }
+        );
+    } finally {
+        if (dbSession) {
+            await dbSession.endSession();
         }
-      
-
+    }
 }

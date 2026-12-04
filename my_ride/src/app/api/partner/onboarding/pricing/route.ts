@@ -1,119 +1,153 @@
-import { auth } from "@/auth";
-import uploadOnCloudinary from "@/lib/cloudinary";
-import connectDb from "@/lib/db";
+import { requireRole } from "@/lib/authGuard";
+import {
+    deleteCloudinaryAsset,
+    uploadAssetOnCloudinary,
+    type UploadedAsset
+} from "@/lib/cloudinary";
+import { IMAGE_MIME_TYPES, validateUploadFile } from "@/lib/security";
 import User from "@/models/user.model";
 import Vehicle from "@/models/vehicle.model";
+import mongoose from "mongoose";
 import { NextRequest } from "next/server";
 
 export async function POST(req: NextRequest) {
+    let uploadedImageAsset: UploadedAsset | null = null;
+    let committed = false;
+    let dbSession: mongoose.ClientSession | null = null;
     try {
-        await connectDb()
-        const session = await auth()
-        if (!session || !session.user?.email) {
-            return Response.json({ message: "unauthorized" }
-                , { status: 400 }
-            )
+        const authRes = await requireRole(["partner"]);
+        if (authRes.errorResponse) return authRes.errorResponse;
+        const partner = authRes.user;
+
+        const existingVehicle = await Vehicle.findOne({ owner: partner._id });
+        if (!existingVehicle) {
+            return Response.json({ message: "Vehicle not found" }, { status: 404 });
         }
 
-        const partner = await User.findOne({ email: session.user.email })
-        if (!partner) {
-            return Response.json({ message: "partner not found" }
-                , { status: 400 }
-            )
+        const formData = await req.formData();
+        const image = formData.get("image") as File | null;
+        const baseFareRaw = formData.get("baseFare");
+        const pricePerKMRaw = formData.get("pricePerKM");
+        const waitingChargeRaw = formData.get("waitingCharge");
+
+        let updated = false;
+        let nextBaseFare: number | undefined;
+        let nextWaitingCharge: number | undefined;
+        let nextPricePerKM: number | undefined;
+
+        // Validate all fare fields BEFORE uploading any image to Cloudinary
+        if (baseFareRaw !== null && String(baseFareRaw).trim() !== "") {
+            const val = Number(baseFareRaw);
+            if (!Number.isFinite(val) || val <= 0 || val > 50000) {
+                return Response.json({ message: "Base fare must be a positive number" }, { status: 400 });
+            }
+            nextBaseFare = val;
+            updated = true;
         }
 
-        const vehicle = await Vehicle.findOne({ owner: partner._id })
-        if (!vehicle) {
-            return Response.json({ message: "vehicle not found" }
-                , { status: 400 }
-            )
+        if (waitingChargeRaw !== null && String(waitingChargeRaw).trim() !== "") {
+            const val = Number(waitingChargeRaw);
+            if (!Number.isFinite(val) || val < 0 || val > 5000) {
+                return Response.json({ message: "Waiting charge must be zero or positive" }, { status: 400 });
+            }
+            nextWaitingCharge = val;
+            updated = true;
         }
 
-        const formData=await req.formData()
-        const image=formData.get("image") as File | null
-        const baseFare=formData.get("baseFare")
-         const pricePerKM=formData.get("pricePerKM")
-          const waitingCharge=formData.get("waitingCharge")
+        if (pricePerKMRaw !== null && String(pricePerKMRaw).trim() !== "") {
+            const val = Number(pricePerKMRaw);
+            if (!Number.isFinite(val) || val <= 0 || val > 5000) {
+                return Response.json({ message: "Price per KM must be a positive number" }, { status: 400 });
+            }
+            nextPricePerKM = val;
+            updated = true;
+        }
 
-          let updated=false
+        if (image && image.size > 0) {
+            const check = await validateUploadFile(image, IMAGE_MIME_TYPES, 5 * 1024 * 1024);
+            if (!check.valid) {
+                return Response.json({ message: `Vehicle image: ${check.message}` }, { status: 400 });
+            }
+            updated = true;
+        }
 
-          if(image && image.size>0){
-            const imageUrl=await uploadOnCloudinary(image)
-            vehicle.imageUrl=imageUrl
-            updated=true
-          }
+        if (!updated) {
+            return Response.json({ message: "Nothing to update" }, { status: 400 });
+        }
 
-          
-          if(baseFare!==null){
-            vehicle.baseFare=Number(baseFare)
-            updated=true
-          }
-           if(waitingCharge!==null){
-            vehicle.waitingCharge=Number(waitingCharge)
-            updated=true
-          }
-           if(pricePerKM!==null){
-            vehicle.pricePerKM=Number(pricePerKM)
-            updated=true
-          }
+        if (image && image.size > 0) {
+            uploadedImageAsset = await uploadAssetOnCloudinary(image);
+            if (!uploadedImageAsset) {
+                return Response.json({ message: "Failed to upload vehicle image" }, { status: 500 });
+            }
+        }
 
-          if(updated==false){
-              return Response.json({ message: "Nothing to update" }
-                , { status: 400 }
-            )
-          }
+        dbSession = await mongoose.startSession();
+        const session = dbSession;
 
-          vehicle.status="pending"
-          vehicle.rejectionReason=undefined
-          await vehicle.save()
-          partner.partnerOnBoardingSteps=6
-          await partner.save()
+        const foundVehicle = await session.withTransaction(async () => {
+            const txVehicle = await Vehicle.findOne({ owner: partner._id }).session(session);
+            if (!txVehicle) {
+                return false;
+            }
+            const txPartner = await User.findById(partner._id).session(session);
+            if (!txPartner) {
+                throw new Error("Partner account not found");
+            }
 
-           return Response.json({ message: "pricing submitted" }
-                , { status: 200 }
-            )
+            if (nextBaseFare !== undefined) txVehicle.baseFare = nextBaseFare;
+            if (nextWaitingCharge !== undefined) txVehicle.waitingCharge = nextWaitingCharge;
+            if (nextPricePerKM !== undefined) txVehicle.pricePerKM = nextPricePerKM;
+            if (uploadedImageAsset) txVehicle.imageUrl = uploadedImageAsset.url;
+
+            txVehicle.status = "pending";
+            txVehicle.rejectionReason = undefined;
+            await txVehicle.save({ session });
+
+            txPartner.partnerOnBoardingSteps = 6;
+            await txPartner.save({ session });
+
+            return true;
+        });
+
+        committed = true;
+
+        if (!foundVehicle) {
+            if (uploadedImageAsset) {
+                await deleteCloudinaryAsset(uploadedImageAsset.publicId, uploadedImageAsset.resourceType);
+            }
+            return Response.json({ message: "Vehicle not found" }, { status: 404 });
+        }
+
+        return Response.json({ message: "Pricing submitted" }, { status: 200 });
 
     } catch (error) {
-
-           return Response.json({ message: `pricing error ${error}` }
-                , { status: 500 }
-            )
-
+        if (!committed && uploadedImageAsset) {
+            await deleteCloudinaryAsset(uploadedImageAsset.publicId, uploadedImageAsset.resourceType);
+        }
+        console.error("pricing error:", error);
+        return Response.json({ message: "Failed to submit pricing" }, { status: 500 });
+    } finally {
+        if (dbSession) {
+            await dbSession.endSession();
+        }
     }
 }
 
-
-export async function GET(){
+export async function GET() {
     try {
-         await connectDb()
-        const session = await auth()
-        if (!session || !session.user?.email) {
-            return Response.json({ message: "unauthorized" }
-                , { status: 400 }
-            )
-        }
+        const authRes = await requireRole(["partner"]);
+        if (authRes.errorResponse) return authRes.errorResponse;
+        const partner = authRes.user;
 
-        const partner = await User.findOne({ email: session.user.email })
-        if (!partner) {
-            return Response.json({ message: "partner not found" }
-                , { status: 400 }
-            )
-        }
-
-        const vehicle = await Vehicle.findOne({ owner: partner._id })
+        const vehicle = await Vehicle.findOne({ owner: partner._id }).lean();
         if (!vehicle) {
-            return Response.json({ message: "vehicle not found" }
-                , { status: 400 }
-            )
+            return Response.json({ message: "Vehicle not found" }, { status: 404 });
         }
 
-        return Response.json(vehicle
-                , { status: 200 }
-            )
-
+        return Response.json(vehicle, { status: 200 });
     } catch (error) {
-         return Response.json({ message: "pricingGetError" }
-                , { status: 500 }
-            )
+        console.error("pricingGetError:", error);
+        return Response.json({ message: "Failed to fetch pricing" }, { status: 500 });
     }
 }

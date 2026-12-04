@@ -1,11 +1,28 @@
 import connectDb from "@/lib/db";
+import { checkRateLimit, getClientIp } from "@/lib/rateLimit";
+import { generateNumericOtp } from "@/lib/security";
 import { sendMail } from "@/lib/sendMail";
 import User from "@/models/user.model";
 import { NextRequest, NextResponse } from "next/server";
 
+const GENERIC_RESEND_RESPONSE = {
+    success: true,
+    message: "If an unverified account exists for this email, a new OTP has been sent."
+};
+
 export async function POST(req: NextRequest) {
     try {
-        const { email } = await req.json();
+        const ip = getClientIp(req);
+        const rl = checkRateLimit(`resend-otp:${ip}`, 5, 10 * 60 * 1000);
+        if (!rl.allowed) {
+            return NextResponse.json(
+                { message: "Too many OTP requests. Please wait before trying again." },
+                { status: 429, headers: { "Retry-After": String(rl.retryAfterSec) } }
+            );
+        }
+
+        const body = await req.json();
+        const email = typeof body?.email === "string" ? body.email.toLowerCase().trim() : "";
         if (!email) {
             return NextResponse.json(
                 { message: "Email is required" },
@@ -14,33 +31,19 @@ export async function POST(req: NextRequest) {
         }
 
         await connectDb();
-        const normalizedEmail = email.toLowerCase().trim();
-        const user = await User.findOne({ email: normalizedEmail });
+        const user = await User.findOne({ email });
 
-        if (!user) {
-            return NextResponse.json(
-                { message: "Account not found. Please sign up first." },
-                { status: 404 }
-            );
+        if (!user || user.isEmailVerified) {
+            return NextResponse.json(GENERIC_RESEND_RESPONSE, { status: 200 });
         }
 
-        if (user.isEmailVerified) {
-            return NextResponse.json(
-                { message: "Email is already verified. Please login." },
-                { status: 400 }
-            );
-        }
-
-        const otp = Math.floor(100000 + Math.random() * 900000).toString();
+        const otp = generateNumericOtp(6);
         const otpExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
 
         user.otp = otp;
         user.otpExpiresAt = otpExpiresAt;
+        user.otpAttempts = 0;
         await user.save();
-
-        console.log(`\n========================================`);
-        console.log(`🔄 RESENT EMAIL OTP FOR [${normalizedEmail}]: ${otp}`);
-        console.log(`========================================\n`);
 
         const emailHtml = `
         <!DOCTYPE html>
@@ -71,7 +74,7 @@ export async function POST(req: NextRequest) {
               <p class="otp-code">${otp}</p>
             </div>
             <p style="color: #6b7280; font-size: 13px;">
-              ⏱️ This OTP is valid for <strong>10 minutes</strong>.
+              This OTP is valid for <strong>10 minutes</strong>.
             </p>
             <div class="footer">
               &copy; ${new Date().getFullYear()} MY RIDE. All rights reserved.
@@ -83,7 +86,7 @@ export async function POST(req: NextRequest) {
 
         try {
             await sendMail(
-                normalizedEmail,
+                email,
                 `${otp} is your new MY RIDE verification code`,
                 emailHtml,
                 `Your new MY RIDE verification code is: ${otp}. It is valid for 10 minutes.`
@@ -92,15 +95,12 @@ export async function POST(req: NextRequest) {
             console.error("Nodemailer resend error:", mailErr);
         }
 
-        return NextResponse.json({
-            success: true,
-            message: "A new OTP has been sent to your email"
-        }, { status: 200 });
+        return NextResponse.json(GENERIC_RESEND_RESPONSE, { status: 200 });
 
     } catch (error) {
         console.error("Resend OTP error:", error);
         return NextResponse.json(
-            { message: `Failed to resend OTP: ${error}` },
+            { message: "Failed to resend OTP. Please try again." },
             { status: 500 }
         );
     }

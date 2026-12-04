@@ -1,21 +1,68 @@
 import connectDb from "@/lib/db";
+import { checkRateLimit, getClientIp } from "@/lib/rateLimit";
 import User from "@/models/user.model";
 import Vehicle from "@/models/vehicle.model";
 import { NextRequest, NextResponse } from "next/server";
 
+const ALLOWED_VEHICLE_TYPES = new Set([
+    "bike",
+    "car",
+    "loading",
+    "truck",
+    "auto"
+]);
+
 export async function POST(req: NextRequest) {
     try {
-        await connectDb();
-        const { latitude, longitude, vehicleType } = await req.json();
-        if (!latitude || !longitude) {
+        const ip = getClientIp(req);
+        const rl = checkRateLimit(`nearby:${ip}`, 60, 60 * 1000);
+        if (!rl.allowed) {
             return NextResponse.json(
-                { message: "coordinates not found" },
+                { message: "Too many search requests. Please slow down." },
+                { status: 429, headers: { "Retry-After": String(rl.retryAfterSec) } }
+            );
+        }
+
+        await connectDb();
+        const body = await req.json();
+        const rawLat = body?.latitude;
+        const rawLon = body?.longitude;
+        const isScalarCoord = (val: unknown): val is number | string =>
+            typeof val === "number" || (typeof val === "string" && val.trim() !== "");
+
+        if (!isScalarCoord(rawLat) || !isScalarCoord(rawLon)) {
+            return NextResponse.json(
+                { message: "Valid coordinates are required" },
                 { status: 400 }
             );
         }
 
-        // 1. O(1) memory projection: Only fetch _id for nearby online partners within 15km
-        let partners = await User.find({
+        const latitude = Number(rawLat);
+        const longitude = Number(rawLon);
+        const vehicleType = typeof body?.vehicleType === "string" ? body.vehicleType : "";
+
+        if (
+            !Number.isFinite(latitude) ||
+            !Number.isFinite(longitude) ||
+            latitude < -90 ||
+            latitude > 90 ||
+            longitude < -180 ||
+            longitude > 180
+        ) {
+            return NextResponse.json(
+                { message: "Valid coordinates are required" },
+                { status: 400 }
+            );
+        }
+
+        if (!ALLOWED_VEHICLE_TYPES.has(vehicleType)) {
+            return NextResponse.json(
+                { message: "Invalid vehicle type" },
+                { status: 400 }
+            );
+        }
+
+        const partners = await User.find({
             role: "partner",
             partnerStatus: "approved",
             isOnline: true,
@@ -32,7 +79,6 @@ export async function POST(req: NextRequest) {
 
         let partnerIds = partners.map(p => p._id);
 
-        // 2. If no partners within 15km, check active approved partners who are currently online
         if (partnerIds.length === 0) {
             const fallbackPartners = await User.find({
                 role: "partner",
@@ -42,7 +88,6 @@ export async function POST(req: NextRequest) {
             partnerIds = fallbackPartners.map(p => p._id);
         }
 
-        // If no partners are online, return empty list (driver is offline, vehicle cannot be seen)
         if (partnerIds.length === 0) {
             return NextResponse.json([], { status: 200 });
         }
@@ -57,8 +102,9 @@ export async function POST(req: NextRequest) {
         return NextResponse.json(vehicles, { status: 200 });
 
     } catch (error) {
+        console.error("near by vehicles error:", error);
         return NextResponse.json(
-            { message: `near by vehicles error ${error}` },
+            { message: "Failed to fetch nearby vehicles" },
             { status: 500 }
         );
     }

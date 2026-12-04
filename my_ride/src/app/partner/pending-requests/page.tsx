@@ -92,7 +92,7 @@ export default function PendingRequestsPage() {
         try {
             setAcceptingId(id)
             setConflictNotification(null)
-            const { data } = await axios.get(`/api/partner/bookings/${id}/accept`)
+            const { data } = await axios.post(`/api/partner/bookings/${id}/accept`)
             
             // Immediately remove from requested state
             setRequestedBookings(prev => prev.filter(b => b._id !== id))
@@ -128,7 +128,7 @@ export default function PendingRequestsPage() {
     const handleReject = async (id: string) => {
         try {
             setRejectingId(id)
-            await axios.get(`/api/partner/bookings/${id}/reject`)
+            await axios.post(`/api/partner/bookings/${id}/reject`)
             
             // Immediately remove from state
             setRequestedBookings(prev => prev.filter(b => b._id !== id))

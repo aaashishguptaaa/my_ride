@@ -16,6 +16,10 @@ role:"user" | "partner" | "admin"
 isEmailVerified?:boolean
 otp?:string,
 otpExpiresAt?:Date
+otpAttempts?:number
+resetOtp?:string,
+resetOtpExpiresAt?:Date
+resetOtpAttempts?:number
 partnerOnBoardingSteps:number
 mobileNumber?:string
 partnerStatus:"pending" | "approved" | "rejected"
@@ -88,6 +92,20 @@ otp:{
 },
 otpExpiresAt:{
     type:Date
+},
+otpAttempts:{
+    type:Number,
+    default:0
+},
+resetOtp:{
+    type:String
+},
+resetOtpExpiresAt:{
+    type:Date
+},
+resetOtpAttempts:{
+    type:Number,
+    default:0
 },
 socketId:{
     type:String,

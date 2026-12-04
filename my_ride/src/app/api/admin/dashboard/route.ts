@@ -1,28 +1,13 @@
-import { auth } from "@/auth";
-import connectDb from "@/lib/db";
+import { requireRole } from "@/lib/authGuard";
 import User from "@/models/user.model";
 import Vehicle from "@/models/vehicle.model";
-import { NextRequest, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 
-export async function GET(req: NextRequest) {
+export async function GET() {
     try {
-        await connectDb();
-        const session = await auth();
-        if (!session || !session.user?.email) {
-            return NextResponse.json({ message: "unauthorized" }, { status: 401 });
-        }
+        const authRes = await requireRole(["admin"]);
+        if (authRes.errorResponse) return authRes.errorResponse;
 
-        let role = session.user.role;
-        if (role !== "admin") {
-            const dbUser = await User.findOne({ email: session.user.email }).select("role").lean();
-            if (dbUser) role = dbUser.role;
-        }
-
-        if (role !== "admin") {
-            return NextResponse.json({ message: "unauthorized" }, { status: 403 });
-        }
-
-        // Concurrently run count queries in parallel (cuts latency by ~70%)
         const [
             totalPartners,
             totalApprovedPartners,
@@ -44,7 +29,7 @@ export async function GET(req: NextRequest) {
                 status: "pending",
                 baseFare: { $exists: true },
                 pricePerKM: { $exists: true }
-            }).populate("owner").lean()
+            }).populate("owner", "name email mobileNumber").lean()
         ]);
 
         const partnerIds = pendingPartnerUsers.map((p) => p._id);
@@ -65,22 +50,20 @@ export async function GET(req: NextRequest) {
 
         return NextResponse.json({
             pendingVehicles,
-            stats: { 
+            stats: {
                 totalPartners,
                 totalApprovedPartners,
                 totalPendingPartners,
                 totalRejectedPartners
             },
             pendingPartnersReviews
-        }, {
-            status: 200
-        });
+        }, { status: 200 });
 
     } catch (error) {
-        return NextResponse.json({
-            message: `admin dashboard error ${error}`
-        }, {
-            status: 500
-        });
+        console.error("admin dashboard error:", error);
+        return NextResponse.json(
+            { message: "Failed to load admin dashboard" },
+            { status: 500 }
+        );
     }
 }

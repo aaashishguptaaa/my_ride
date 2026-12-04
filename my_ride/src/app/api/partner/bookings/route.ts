@@ -1,31 +1,26 @@
-import { auth } from "@/auth";
-import connectDb from "@/lib/db";
+import { requireRole } from "@/lib/authGuard";
 import Booking from "@/models/booking.model";
-import User from "@/models/user.model";
-import { NextRequest, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 
-export async function GET(req: NextRequest) {
+export async function GET() {
     try {
-        await connectDb();
-        const session = await auth();
-        if (!session || !session.user?.email) {
-            return NextResponse.json({ message: "unauthorized" }, { status: 401 });
-        }
-
-        const driver = await User.findOne({ email: session.user.email }).select("_id").lean();
-        if (!driver) {
-            return NextResponse.json({ message: "driver not found" }, { status: 404 });
-        }
+        const authRes = await requireRole(["partner"]);
+        if (authRes.errorResponse) return authRes.errorResponse;
+        const driver = authRes.user;
 
         const bookings = await Booking.find({ driver: driver._id })
-            .populate("user driver vehicle")
+            .select("-pickUpOtp -dropOtp")
+            .populate("user", "name email mobileNumber")
+            .populate("driver", "name email mobileNumber")
+            .populate("vehicle")
             .sort({ createdAt: -1 })
             .lean();
 
         return NextResponse.json(bookings, { status: 200 });
     } catch (error) {
+        console.error("get bookings for partner error:", error);
         return NextResponse.json(
-            { message: `get bookings for partner error ${error}` },
+            { message: "Failed to fetch partner bookings" },
             { status: 500 }
         );
     }

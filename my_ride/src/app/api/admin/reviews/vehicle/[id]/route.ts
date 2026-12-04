@@ -1,6 +1,4 @@
-import { auth } from "@/auth";
-import connectDb from "@/lib/db";
-import User from "@/models/user.model";
+import { isValidObjectId, requireRole } from "@/lib/authGuard";
 import Vehicle from "@/models/vehicle.model";
 import { NextRequest } from "next/server";
 
@@ -9,40 +7,28 @@ export async function GET(
     context: { params: Promise<{ id: string }> }
 ) {
     try {
-        await connectDb()
-        const session = await auth()
-        if (!session || !session.user?.email) {
-            return Response.json({ message: "unauthorized" }, { status: 401 })
+        const authRes = await requireRole(["admin"]);
+        if (authRes.errorResponse) return authRes.errorResponse;
+
+        const vehicleId = (await context.params).id;
+        if (!isValidObjectId(vehicleId)) {
+            return Response.json({ message: "Invalid vehicle ID" }, { status: 400 });
         }
 
-        let role = session.user.role
-        if (role !== "admin") {
-            const dbUser = await User.findOne({ email: session.user.email })
-            if (dbUser) role = dbUser.role
+        const vehicle = await Vehicle.findById(vehicleId)
+            .populate("owner", "name email mobileNumber")
+            .lean();
+
+        if (!vehicle) {
+            return Response.json({ message: "Vehicle not found" }, { status: 404 });
         }
 
-        if (role !== "admin") {
-            return Response.json({ message: "unauthorized" }, { status: 403 })
-        }
-        const vehicleId=(await context.params).id
-        const vehicle=await Vehicle.findById(vehicleId).populate("owner")
-
-        if(!vehicle){
-            return Response.json(
-                {message:"vehicle not found"},
-                {status:400}
-            )
-        }
-
-         return Response.json(
-                vehicle,
-                {status:200}
-            )
+        return Response.json(vehicle, { status: 200 });
     } catch (error) {
-         return Response.json(
-                {message:`vehicle review get error ${error}`},
-                {status:500}
-            )
+        console.error("vehicle review get error:", error);
+        return Response.json(
+            { message: "Failed to fetch vehicle review details" },
+            { status: 500 }
+        );
     }
-    
 }

@@ -275,7 +275,7 @@ function PartnerDashboard() {
                             actionLabel={requestLoading?"Requesting...":"Request Again"}
                             onAction={async ()=>{
                                 setRequestLoading(true)
-                              await axios.get("/api/partner/video-kyc/request")
+                              await axios.post("/api/partner/video-kyc/request")
                               setRequestLoading(false)
                             }}
                         />

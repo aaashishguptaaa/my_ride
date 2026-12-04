@@ -1,11 +1,12 @@
-import connectDb from "@/lib/db";
+import { requireRole } from "@/lib/authGuard";
 import Booking from "@/models/booking.model";
 import { NextResponse } from "next/server";
 
 export async function GET() {
     try {
-        await connectDb();
-         
+        const authRes = await requireRole(["admin"]);
+        if (authRes.errorResponse) return authRes.errorResponse;
+
         const sevenDaysAgo = new Date();
         sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
 
@@ -17,6 +18,7 @@ export async function GET() {
         const earningMap: Record<string, number> = {};
 
         bookings.forEach(b => {
+            if (!b.createdAt) return;
             const date = new Date(b.createdAt).toLocaleDateString("en-IN", {
                 day: "2-digit",
                 month: "short"
@@ -33,8 +35,9 @@ export async function GET() {
         return NextResponse.json(earnings, { status: 200 });
 
     } catch (error) {
+        console.error("admin earning error:", error);
         return NextResponse.json(
-            { message: "admin earning error" },
+            { message: "Failed to fetch admin earnings" },
             { status: 500 }
         );
     }

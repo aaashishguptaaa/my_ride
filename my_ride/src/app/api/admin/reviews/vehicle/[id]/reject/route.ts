@@ -1,6 +1,4 @@
-import { auth } from "@/auth";
-import connectDb from "@/lib/db";
-import User from "@/models/user.model";
+import { isValidObjectId, requireRole } from "@/lib/authGuard";
 import Vehicle from "@/models/vehicle.model";
 import { NextRequest } from "next/server";
 
@@ -9,50 +7,41 @@ export async function POST(
     context: { params: Promise<{ id: string }> }
 ) {
     try {
-        await connectDb()
-        const session = await auth()
-        if (!session || !session.user?.email) {
-            return Response.json({ message: "unauthorized" }, { status: 401 })
+        const authRes = await requireRole(["admin"]);
+        if (authRes.errorResponse) return authRes.errorResponse;
+
+        const vehicleId = (await context.params).id;
+        if (!isValidObjectId(vehicleId)) {
+            return Response.json({ message: "Invalid vehicle ID" }, { status: 400 });
         }
 
-        let role = session.user.role
-        if (role !== "admin") {
-            const dbUser = await User.findOne({ email: session.user.email })
-            if (dbUser) role = dbUser.role
+        const body = await req.json();
+        const reason = typeof body?.reason === "string" ? body.reason.trim() : "";
+        if (!reason) {
+            return Response.json({ message: "Rejection reason is required" }, { status: 400 });
         }
-
-        if (role !== "admin") {
-            return Response.json({ message: "unauthorized" }, { status: 403 })
-        }
-
-        const {reason}=await req.json()
-
-        await connectDb()
-
-        const vehicleId=(await context.params).id
-        const vehicle=await Vehicle.findById(vehicleId)
-
-        if(!vehicle){
+        if (reason.length > 500) {
             return Response.json(
-                {message:"vehicle not found"},
-                {status:400}
-            )
+                { message: "Rejection reason must be at most 500 characters" },
+                { status: 400 }
+            );
         }
 
-        vehicle.status="rejected"
-        vehicle.rejectionReason=reason
-        await vehicle.save()
+        const vehicle = await Vehicle.findById(vehicleId);
+        if (!vehicle) {
+            return Response.json({ message: "Vehicle not found" }, { status: 404 });
+        }
 
-   
-         return Response.json(
-                vehicle,
-                {status:200}
-            )
+        vehicle.status = "rejected";
+        vehicle.rejectionReason = reason;
+        await vehicle.save();
+
+        return Response.json(vehicle, { status: 200 });
     } catch (error) {
-         return Response.json(
-                {message:`vehicle rejected error ${error}`},
-                {status:500}
-            )
+        console.error("vehicle rejected error:", error);
+        return Response.json(
+            { message: "Failed to reject vehicle" },
+            { status: 500 }
+        );
     }
-    
 }

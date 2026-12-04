@@ -1,95 +1,83 @@
-import { auth } from "@/auth";
-import connectDb from "@/lib/db";
+import { requireAuthUser } from "@/lib/authGuard";
 import PartnerBank from "@/models/partnerBank.model";
-import User from "@/models/user.model";
 import { NextRequest } from "next/server";
 
-export async function POST(req:NextRequest) {
+const IFSC_REGEX = /^[A-Z]{4}0[A-Z0-9]{6}$/;
+
+export async function POST(req: NextRequest) {
     try {
-        await connectDb()
-        const session = await auth()
-        if (!session || !session.user?.email) {
-            return Response.json({ message: "unauthorized" }
-                , { status: 400 }
-            )
+        const authRes = await requireAuthUser();
+        if (authRes.errorResponse) return authRes.errorResponse;
+        const user = authRes.user;
+
+        if (user.role === "admin") {
+            return Response.json({ message: "Forbidden" }, { status: 403 });
         }
 
-        const user = await User.findOne({ email: session.user.email })
-        if (!user) {
-            return Response.json({ message: "user not found" }
-                , { status: 400 }
-            )
-        } 
+        const body = await req.json();
+        const accountHolder = typeof body?.accountHolder === "string" ? body.accountHolder.trim() : "";
+        const accountNumber = typeof body?.accountNumber === "string" ? body.accountNumber.trim() : "";
+        const ifsc = typeof body?.ifsc === "string" ? body.ifsc.trim().toUpperCase() : "";
+        const upi = typeof body?.upi === "string" ? body.upi.trim() : "";
+        const mobileNumber = typeof body?.mobileNumber === "string" ? body.mobileNumber.trim() : "";
 
-        const {accountHolder,accountNumber,upi,ifsc,mobileNumber}=await req.json()
-       if(!accountHolder || !accountNumber || !ifsc || !mobileNumber){
-             return Response.json({ message: "send all bank details" }
-                , { status: 400 }
-            )
-       }
+        if (
+            !accountHolder ||
+            accountHolder.length < 3 ||
+            accountHolder.length > 100 ||
+            !accountNumber ||
+            accountNumber.length < 9 ||
+            accountNumber.length > 30 ||
+            upi.length > 100 ||
+            !IFSC_REGEX.test(ifsc) ||
+            !/^\d{10}$/.test(mobileNumber)
+        ) {
+            return Response.json({ message: "Please provide valid bank and mobile details" }, { status: 400 });
+        }
 
-       const partnerBank=await PartnerBank.findOneAndUpdate(
-        {owner:user._id},
-        {
-            accountHolder,
-            accountNumber,
-            ifsc,
-            upi,
-            status:"added"
-        },
-        {upsert:true,new:true}
-    )
+        const partnerBank = await PartnerBank.findOneAndUpdate(
+            { owner: user._id },
+            {
+                accountHolder,
+                accountNumber,
+                ifsc,
+                upi,
+                status: "added"
+            },
+            { upsert: true, new: true }
+        );
 
-    user.mobileNumber=mobileNumber
-    
-        user.partnerOnBoardingSteps=3
-  
-    user.partnerStatus="pending"
-    await user.save()
+        user.mobileNumber = mobileNumber;
+        user.partnerOnBoardingSteps = 3;
+        user.partnerStatus = "pending";
+        await user.save();
 
-     return Response.json(
-        partnerBank
-                , { status: 201 }
-            )
-
+        return Response.json(partnerBank, { status: 201 });
     } catch (error) {
-        return Response.json({ message: `partner bank error ${error}` }
-                , { status: 500 }
-            ) 
+        console.error("partner bank error:", error);
+        return Response.json(
+            { message: "Failed to save bank details" },
+            { status: 500 }
+        );
     }
 }
 
-
-export async function GET(req:NextRequest) {
+export async function GET() {
     try {
-         await connectDb()
-        const session = await auth()
-        if (!session || !session.user?.email) {
-            return Response.json({ message: "unauthorized" }
-                , { status: 400 }
-            )
+        const authRes = await requireAuthUser();
+        if (authRes.errorResponse) return authRes.errorResponse;
+        const user = authRes.user;
+
+        const partnerBank = await PartnerBank.findOne({ owner: user._id }).lean();
+        if (partnerBank) {
+            return Response.json({ mobileNumber: user.mobileNumber, partnerBank }, { status: 200 });
         }
-
-        const user = await User.findOne({ email: session.user.email })
-        if (!user) {
-            return Response.json({ message: "user not found" }
-                , { status: 400 }
-            )
-        } 
-
-         const partnerBank=await PartnerBank.findOne({owner:user._id})
-         if(partnerBank){
-             return Response.json({mobileNumber:user.mobileNumber,partnerBank}
-                , { status: 200 }
-            )
-         }else{
-            return  Response.json({ message: "bank details not found" }
-                , { status: 400 }
-            )
-         }
+        return Response.json({ message: "Bank details not found" }, { status: 404 });
     } catch (error) {
-        return Response.json({ message: `get partner bank error ${error}` }
-                , { status: 500 }
-            ) 
+        console.error("get partner bank error:", error);
+        return Response.json(
+            { message: "Failed to fetch bank details" },
+            { status: 500 }
+        );
     }
 }

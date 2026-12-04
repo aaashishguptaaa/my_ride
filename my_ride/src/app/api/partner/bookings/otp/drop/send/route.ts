@@ -1,27 +1,64 @@
-import connectDb from "@/lib/db";
+import { emitSocketEvent, isValidObjectId, requireRole } from "@/lib/authGuard";
+import { checkRateLimit } from "@/lib/rateLimit";
+import { generateNumericOtp } from "@/lib/security";
 import { sendMail } from "@/lib/sendMail";
 import Booking from "@/models/booking.model";
 import { NextRequest, NextResponse } from "next/server";
-import axios from "axios";
 
-export async function POST(req:NextRequest) {
+export async function POST(req: NextRequest) {
     try {
-        await connectDb()
-        const {bookingId}=await req.json()
-        const booking=await Booking.findById(bookingId).populate("user")
-        if(!booking){
+        const authRes = await requireRole(["partner"]);
+        if (authRes.errorResponse) return authRes.errorResponse;
+        const currentDriver = authRes.user;
+
+        const rl = checkRateLimit(`drop-otp-send:${String(currentDriver._id)}`, 10, 5 * 60 * 1000);
+        if (!rl.allowed) {
             return NextResponse.json(
-                {message:"booking not found"},
-                {status:400}
-            )
+                { message: "Too many OTP requests. Please wait." },
+                { status: 429, headers: { "Retry-After": String(rl.retryAfterSec) } }
+            );
         }
 
-        const otp=Math.floor(1000+Math.random()*9000).toString()
-        booking.dropOtp = otp
-        booking.dropOtpExpires = new Date(Date.now() + 5 * 60 * 1000)
-        await booking.save()
+        const body = await req.json();
+        const bookingId = body?.bookingId;
+        if (!isValidObjectId(bookingId)) {
+            return NextResponse.json({ message: "Invalid booking ID" }, { status: 400 });
+        }
 
-        // Send email in background asynchronously so UI is not blocked
+        const booking = await Booking.findById(bookingId).populate("user", "email name");
+        if (!booking) {
+            return NextResponse.json({ message: "Booking not found" }, { status: 404 });
+        }
+
+        if (String(booking.driver) !== String(currentDriver._id)) {
+            return NextResponse.json({ message: "Forbidden" }, { status: 403 });
+        }
+
+        if (booking.bookingStatus !== "started") {
+            return NextResponse.json({ message: "Ride must be started first" }, { status: 400 });
+        }
+
+        const otp = generateNumericOtp(4);
+        const updatedBooking = await Booking.findOneAndUpdate(
+            {
+                _id: booking._id,
+                driver: currentDriver._id,
+                bookingStatus: "started"
+            },
+            {
+                $set: {
+                    dropOtp: otp,
+                    dropOtpExpires: new Date(Date.now() + 5 * 60 * 1000),
+                    dropOtpAttempts: 0
+                }
+            },
+            { new: true }
+        );
+
+        if (!updatedBooking) {
+            return NextResponse.json({ message: "Ride must be started first" }, { status: 400 });
+        }
+
         if (booking.user?.email) {
             sendMail(
                 booking.user.email,
@@ -37,27 +74,24 @@ export async function POST(req:NextRequest) {
           <b>MY_RIDE</b>
         </div>
         `
-            ).catch(err => console.error("Drop OTP email background error:", err))
+            ).catch(err => console.error("Drop OTP email background error:", err));
         }
 
-        // Notify passenger via socket in background
-        if (process.env.NEXT_PUBLIC_SOCKET_SERVER_URL) {
-            axios.post(`${process.env.NEXT_PUBLIC_SOCKET_SERVER_URL}/emit`, {
-                event: "otp-generated",
-                roomId: bookingId,
-                userId: booking.user?._id || booking.user,
-                data: { type: "drop", otp }
-            }).catch(socketErr => console.error("Socket emit drop otp error:", socketErr))
-        }
+        await emitSocketEvent({
+            event: "otp-generated",
+            userId: String(booking.user?._id || booking.user),
+            data: { type: "drop", otp }
+        });
 
         return NextResponse.json(
-            { message: "drop otp sent", otp },
+            { message: "Drop OTP sent to passenger" },
             { status: 200 }
-        )
+        );
     } catch (error) {
-         return NextResponse.json(
-            {message:"drop otp error"},
-            {status:500}
-        )
+        console.error("drop otp error:", error);
+        return NextResponse.json(
+            { message: "Failed to send drop OTP" },
+            { status: 500 }
+        );
     }
 }

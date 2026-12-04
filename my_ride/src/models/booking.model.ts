@@ -42,14 +42,17 @@ export interface IBooking {
 
     bookingStatus: BookingStatus
     paymentStatus: PaymentStatus
+    razorpayOrderId?: string
     paymentDeadline:Date
     adminCommission: number
     partnerAmount: number
 
     pickUpOtp: string,
     pickUpOtpExpires: Date
+    pickUpOtpAttempts?: number
     dropOtp: string,
     dropOtpExpires: Date,
+    dropOtpAttempts?: number
     createdAt?: Date
     updatedAt?: Date
 }
@@ -116,6 +119,9 @@ const bookingSchema = new mongoose.Schema<IBooking>({
         enum:["pending","paid","cash","failed"],
         default:"pending"
     },
+    razorpayOrderId:{
+        type:String
+    },
     paymentDeadline:{
      type:Date
     },
@@ -139,8 +145,16 @@ const bookingSchema = new mongoose.Schema<IBooking>({
     pickUpOtpExpires:{
         type:Date
     },
+    pickUpOtpAttempts:{
+        type:Number,
+        default:0
+    },
      dropOtpExpires:{
         type:Date
+    },
+    dropOtpAttempts:{
+        type:Number,
+        default:0
     }
 
 

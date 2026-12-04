@@ -1,25 +1,40 @@
-import connectDb from "@/lib/db";
+import { emitSocketEvent, isValidObjectId, requireRole } from "@/lib/authGuard";
 import Booking from "@/models/booking.model";
 import { NextRequest, NextResponse } from "next/server";
-import axios from "axios";
 
 export async function POST(req: NextRequest) {
     try {
-        await connectDb();
-        const { bookingId, paymentConfirmed } = await req.json();
+        const authRes = await requireRole(["partner"]);
+        if (authRes.errorResponse) return authRes.errorResponse;
+        const currentDriver = authRes.user;
 
-        if (!bookingId) {
+        const body = await req.json();
+        const bookingId = body?.bookingId;
+        const paymentConfirmed = Boolean(body?.paymentConfirmed);
+
+        if (!isValidObjectId(bookingId)) {
             return NextResponse.json(
-                { message: "Booking ID is required" },
+                { message: "Valid Booking ID is required" },
                 { status: 400 }
             );
         }
 
-        const booking = await Booking.findById(bookingId).populate("user driver");
+        const booking = await Booking.findById(bookingId)
+            .select("-pickUpOtp -dropOtp")
+            .populate("user", "name email mobileNumber")
+            .populate("driver", "name email mobileNumber");
+
         if (!booking) {
             return NextResponse.json(
                 { message: "Booking not found" },
                 { status: 404 }
+            );
+        }
+
+        if (String(booking.driver?._id || booking.driver) !== String(currentDriver._id)) {
+            return NextResponse.json(
+                { message: "Forbidden" },
+                { status: 403 }
             );
         }
 
@@ -30,13 +45,17 @@ export async function POST(req: NextRequest) {
             );
         }
 
-        // STRICT PAYMENT CHECK:
-        // If not already paid online, rider MUST explicitly confirm cash/QR collection
-        const isAlreadyPaid = booking.paymentStatus === "paid";
+        if (booking.bookingStatus !== "started") {
+            return NextResponse.json(
+                { message: "Ride must be started with pickup OTP before completion" },
+                { status: 400 }
+            );
+        }
 
+        const isAlreadyPaid = booking.paymentStatus === "paid";
         if (!isAlreadyPaid && !paymentConfirmed) {
             return NextResponse.json(
-                { 
+                {
                     message: "Payment confirmation required. Please confirm you received payment before ending the ride.",
                     paymentPending: true
                 },
@@ -44,7 +63,6 @@ export async function POST(req: NextRequest) {
             );
         }
 
-        // Calculate commissions & earnings
         const adminCommission = booking.fare * 0.10;
         const partnerAmount = booking.fare - adminCommission;
         booking.adminCommission = adminCommission;
@@ -55,35 +73,32 @@ export async function POST(req: NextRequest) {
         booking.dropOtpExpires = undefined;
         await booking.save();
 
-        const socketUrl = process.env.NEXT_PUBLIC_SOCKET_SERVER_URL;
-        if (socketUrl) {
-            Promise.allSettled([
-                axios.post(`${socketUrl}/emit`, {
-                    event: "ride-status-update",
-                    roomId: String(bookingId),
-                    userId: String(booking.user?._id || booking.user),
-                    data: { status: "completed", paymentStatus: "paid", booking }
-                }),
-                axios.post(`${socketUrl}/emit`, {
-                    event: "ride-status-update",
-                    roomId: String(bookingId),
-                    userId: String(booking.driver?._id || booking.driver),
-                    data: { status: "completed", paymentStatus: "paid", booking }
-                }),
-                axios.post(`${socketUrl}/emit`, {
-                    event: "ride-payment-updated",
-                    roomId: String(bookingId),
-                    userId: String(booking.user?._id || booking.user),
-                    data: { bookingId, paymentStatus: "paid" }
-                }),
-                axios.post(`${socketUrl}/emit`, {
-                    event: "ride-payment-updated",
-                    roomId: String(bookingId),
-                    userId: String(booking.driver?._id || booking.driver),
-                    data: { bookingId, paymentStatus: "paid" }
-                })
-            ]).catch(err => console.error("Socket emit complete ride error:", err));
-        }
+        Promise.allSettled([
+            emitSocketEvent({
+                event: "ride-status-update",
+                roomId: String(bookingId),
+                userId: String(booking.user?._id || booking.user),
+                data: { status: "completed", paymentStatus: "paid", booking }
+            }),
+            emitSocketEvent({
+                event: "ride-status-update",
+                roomId: String(bookingId),
+                userId: String(booking.driver?._id || booking.driver),
+                data: { status: "completed", paymentStatus: "paid", booking }
+            }),
+            emitSocketEvent({
+                event: "ride-payment-updated",
+                roomId: String(bookingId),
+                userId: String(booking.user?._id || booking.user),
+                data: { bookingId, paymentStatus: "paid" }
+            }),
+            emitSocketEvent({
+                event: "ride-payment-updated",
+                roomId: String(bookingId),
+                userId: String(booking.driver?._id || booking.driver),
+                data: { bookingId, paymentStatus: "paid" }
+            })
+        ]);
 
         return NextResponse.json({
             success: true,
@@ -94,7 +109,7 @@ export async function POST(req: NextRequest) {
     } catch (error: any) {
         console.error("Complete ride error:", error);
         return NextResponse.json(
-            { message: `Failed to complete ride: ${error.message || error}` },
+            { message: "Failed to complete ride" },
             { status: 500 }
         );
     }

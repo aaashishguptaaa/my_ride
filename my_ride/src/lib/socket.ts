@@ -10,6 +10,12 @@ export const getSocket = (): Socket => {
         socket = io(process.env.NEXT_PUBLIC_SOCKET_SERVER_URL, {
             transports: ["websocket", "polling"],
             autoConnect: true,
+            auth: (cb) => {
+                fetch("/api/socket/token", { credentials: "include" })
+                    .then((res) => (res.ok ? res.json() : { token: "" }))
+                    .then((data) => cb({ token: data?.token || "" }))
+                    .catch(() => cb({ token: "" }));
+            },
         });
     }
     return socket;

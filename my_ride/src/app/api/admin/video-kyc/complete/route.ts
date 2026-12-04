@@ -1,89 +1,69 @@
-import { auth } from "@/auth";
-import connectDb from "@/lib/db";
+import { emitSocketEvent, requireRole } from "@/lib/authGuard";
 import User from "@/models/user.model";
-import axios from "axios";
 import { NextRequest } from "next/server";
 
 export async function POST(req: NextRequest) {
     try {
-        await connectDb()
-        const session = await auth()
-        if (!session || !session.user?.email) {
-            return Response.json({ message: "unauthorized" }, { status: 401 })
-        }
+        const authRes = await requireRole(["admin"]);
+        if (authRes.errorResponse) return authRes.errorResponse;
 
-        let role = session.user.role
-        if (role !== "admin") {
-            const dbUser = await User.findOne({ email: session.user.email })
-            if (dbUser) role = dbUser.role
-        }
+        const body = await req.json();
+        const roomId = typeof body?.roomId === "string" ? body.roomId.trim() : "";
+        const action = body?.action;
+        const reason = typeof body?.reason === "string" ? body.reason.trim() : "";
 
-        if (role !== "admin") {
-            return Response.json({ message: "unauthorized" }, { status: 403 })
-        }
-
-        const { roomId, action, reason } = await req.json()
         if (!roomId) {
-            return Response.json({ message: "roomId is required" }
-                , { status: 400 }
-            )
+            return Response.json({ message: "roomId is required" }, { status: 400 });
         }
 
-        if (!["approved", "rejected"].includes(action)) {
-            return Response.json({ message: "invalid action" }
-                , { status: 400 }
-            )
+        if (action !== "approved" && action !== "rejected") {
+            return Response.json({ message: "Invalid action" }, { status: 400 });
         }
 
         const partner = await User.findOne({
             videoKycRoomId: roomId,
             role: "partner"
-        })
+        });
 
         if (!partner) {
-            return Response.json({ message: "partner not found" }
-                , { status: 400 }
-            )
+            return Response.json({ message: "Partner not found" }, { status: 404 });
         }
 
         if (action === "approved") {
-            partner.videoKycStatus = "approved"
-            partner.videoKycRejectionReason = undefined
-            partner.partnerOnBoardingSteps = 5
+            partner.videoKycStatus = "approved";
+            partner.videoKycRejectionReason = undefined as any;
+            partner.partnerOnBoardingSteps = 5;
         }
 
         if (action === "rejected") {
             if (!reason) {
-                return Response.json({ message: "rejection reason is required." }
-                    , { status: 400 }
-                )
+                return Response.json(
+                    { message: "Rejection reason is required." },
+                    { status: 400 }
+                );
             }
-            partner.videoKycStatus = "rejected"
-            partner.videoKycRejectionReason = reason.trim()
+            if (reason.length > 500) {
+                return Response.json(
+                    { message: "Rejection reason must be at most 500 characters." },
+                    { status: 400 }
+                );
+            }
+            partner.videoKycStatus = "rejected";
+            partner.videoKycRejectionReason = reason;
         }
 
-        await partner.save()
+        await partner.save();
 
-        try {
-            const socketUrl = process.env.NEXT_PUBLIC_SOCKET_SERVER_URL || "http://localhost:8000"
-            await axios.post(`${socketUrl}/emit`, {
-                event: "kyc-ended",
-                roomId,
-                userId: partner._id,
-                data: { action, reason: partner.videoKycRejectionReason }
-            })
-        } catch (socketErr) {
-            console.error("Socket emit kyc-ended failed:", socketErr)
-        }
+        await emitSocketEvent({
+            event: "kyc-ended",
+            roomId,
+            userId: String(partner._id),
+            data: { action, reason: partner.videoKycRejectionReason }
+        });
 
-        return Response.json({ status: partner.videoKycStatus }
-            , { status: 200 }
-        )
-
-
+        return Response.json({ status: partner.videoKycStatus }, { status: 200 });
     } catch (error) {
- return Response.json({ message:`kyc complete error ${error}` }
-            , { status: 500 }
-        )
+        console.error("kyc complete error:", error);
+        return Response.json({ message: "Failed to complete video KYC" }, { status: 500 });
     }
 }

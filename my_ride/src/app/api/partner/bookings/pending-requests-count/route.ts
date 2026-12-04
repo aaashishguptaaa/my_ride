@@ -1,34 +1,23 @@
-import { auth } from "@/auth";
-import connectDb from "@/lib/db";
+import { requireRole } from "@/lib/authGuard";
 import Booking from "@/models/booking.model";
-import User from "@/models/user.model";
-import { NextRequest, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 
-export async function GET(req:NextRequest) {
+export async function GET() {
     try {
-        await connectDb()
-        const session = await auth()
-        if (!session || !session.user?.email) {
-            return NextResponse.json({ message: "unauthorized" }
-                , { status: 400 }
-            )
-        }
+        const authRes = await requireRole(["partner"]);
+        if (authRes.errorResponse) return authRes.errorResponse;
+        const partner = authRes.user;
 
-        const partner = await User.findOne({ email: session.user.email })
-        if (!partner) {
-            return NextResponse.json({ message: "partner not found" }
-                , { status: 400 }
-            )
-        } 
-
-        const count=await Booking.countDocuments({
-            driver:partner._id,
-            bookingStatus:"requested"
-        })
-        return NextResponse.json({ count }, { status: 200 })
+        const count = await Booking.countDocuments({
+            driver: partner._id,
+            bookingStatus: "requested"
+        });
+        return NextResponse.json({ count }, { status: 200 });
     } catch (error) {
-         return NextResponse.json({ message: `fetch pending req count error ${error}` }
-                , { status: 500 }
-            )
+        console.error("fetch pending req count error:", error);
+        return NextResponse.json(
+            { message: "Failed to fetch pending count" },
+            { status: 500 }
+        );
     }
 }

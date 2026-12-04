@@ -1,42 +1,32 @@
-import { auth } from "@/auth";
-import connectDb from "@/lib/db";
+import { requireRole } from "@/lib/authGuard";
+import { escapeRegex } from "@/lib/security";
 import Booking from "@/models/booking.model";
 import User from "@/models/user.model";
 import { NextRequest, NextResponse } from "next/server";
 
 export async function GET(req: NextRequest) {
     try {
-        await connectDb();
-        const session = await auth();
-        if (!session || !session.user?.email) {
-            return NextResponse.json({ message: "unauthorized" }, { status: 401 });
-        }
-
-        let role = session.user.role;
-        if (role !== "admin") {
-            const dbUser = await User.findOne({ email: session.user.email });
-            if (dbUser) role = dbUser.role;
-        }
-
-        if (role !== "admin") {
-            return NextResponse.json({ message: "unauthorized" }, { status: 403 });
-        }
+        const authRes = await requireRole(["admin"]);
+        if (authRes.errorResponse) return authRes.errorResponse;
 
         const { searchParams } = new URL(req.url);
-        const search = searchParams.get("q") || "";
+        const rawSearch = (searchParams.get("q") || "").trim().slice(0, 100);
 
         const query: any = { role: "user" };
-        if (search) {
+        if (rawSearch) {
+            const safeSearch = escapeRegex(rawSearch);
             query.$or = [
-                { name: { $regex: search, $options: "i" } },
-                { email: { $regex: search, $options: "i" } },
-                { mobileNumber: { $regex: search, $options: "i" } }
+                { name: { $regex: safeSearch, $options: "i" } },
+                { email: { $regex: safeSearch, $options: "i" } },
+                { mobileNumber: { $regex: safeSearch, $options: "i" } }
             ];
         }
 
-        const riders = await User.find(query).sort({ createdAt: -1 }).lean();
+        const riders = await User.find(query)
+            .select("_id name email mobileNumber createdAt")
+            .sort({ createdAt: -1 })
+            .lean();
 
-        // Aggregate booking statistics for all riders
         const riderIds = riders.map(r => r._id);
         const bookingStats = await Booking.aggregate([
             { $match: { user: { $in: riderIds } } },
@@ -85,7 +75,6 @@ export async function GET(req: NextRequest) {
             };
         });
 
-        // Summary stats across all riders
         const totalRiders = riders.length;
         const totalCompletedRidesAll = bookingStats.reduce((acc, curr) => acc + (curr.completedRides || 0), 0);
         const totalRevenue = bookingStats.reduce((acc, curr) => acc + (curr.totalSpent || 0), 0);
@@ -101,6 +90,6 @@ export async function GET(req: NextRequest) {
 
     } catch (error) {
         console.error("Admin riders API error:", error);
-        return NextResponse.json({ message: `admin riders error ${error}` }, { status: 500 });
+        return NextResponse.json({ message: "Failed to fetch riders directory" }, { status: 500 });
     }
 }

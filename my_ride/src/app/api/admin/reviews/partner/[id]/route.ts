@@ -1,5 +1,4 @@
-import { auth } from "@/auth";
-import connectDb from "@/lib/db";
+import { isValidObjectId, requireRole, SAFE_USER_PROJECTION } from "@/lib/authGuard";
 import PartnerBank from "@/models/partnerBank.model";
 import PartnerDocs from "@/models/partnerDocs.model";
 import User from "@/models/user.model";
@@ -11,49 +10,39 @@ export async function GET(
     context: { params: Promise<{ id: string }> }
 ) {
     try {
-        await connectDb()
-        const session = await auth()
-        if (!session || !session.user?.email) {
-            return Response.json({ message: "unauthorized" }, { status: 401 })
+        const authRes = await requireRole(["admin"]);
+        if (authRes.errorResponse) return authRes.errorResponse;
+
+        const partnerId = (await context.params).id;
+        if (!isValidObjectId(partnerId)) {
+            return Response.json({ message: "Invalid partner ID" }, { status: 400 });
         }
 
-        let role = session.user.role
-        if (role !== "admin") {
-            const dbUser = await User.findOne({ email: session.user.email })
-            if (dbUser) role = dbUser.role
+        const partner = await User.findById(partnerId).select(SAFE_USER_PROJECTION).lean();
+        if (!partner || partner.role !== "partner") {
+            return Response.json({ message: "Partner not found" }, { status: 404 });
         }
 
-        if (role !== "admin") {
-            return Response.json({ message: "unauthorized" }, { status: 403 })
-        }
-        const partnerId=(await context.params).id
-        const partner=await User.findById(partnerId)
+        const [vehicle, documents, bank] = await Promise.all([
+            Vehicle.findOne({ owner: partnerId }).lean(),
+            PartnerDocs.findOne({ owner: partnerId }).lean(),
+            PartnerBank.findOne({ owner: partnerId }).lean()
+        ]);
 
-        if(!partner || partner.role!=="partner"){
-            return Response.json(
-                {message:"partner not found"},
-                {status:400}
-            )
-        }
-
-        const vehicle=await Vehicle.findOne({owner:partnerId})
-        const documents=await PartnerDocs.findOne({owner:partnerId})
-         const bank=await PartnerBank.findOne({owner:partnerId})
-
-
-         return Response.json(
+        return Response.json(
             {
                 partner,
-                vehicle:vehicle || null,
-                documents:documents || null,
-                bank:bank || null
+                vehicle: vehicle || null,
+                documents: documents || null,
+                bank: bank || null
             },
-            {status:200}
-         )
+            { status: 200 }
+        );
     } catch (error) {
-return Response.json(
-                {message:`partner get error ${error}`},
-                {status:500}
-            )
+        console.error("partner get error:", error);
+        return Response.json(
+            { message: "Failed to fetch partner details" },
+            { status: 500 }
+        );
     }
 }

@@ -1,61 +1,59 @@
-import { auth } from "@/auth";
-import connectDb from "@/lib/db";
+import { isValidObjectId, requireRole } from "@/lib/authGuard";
 import User from "@/models/user.model";
 import Vehicle from "@/models/vehicle.model";
+import mongoose from "mongoose";
 import { NextRequest } from "next/server";
 
-export async function GET(
+export async function POST(
     req: NextRequest,
     context: { params: Promise<{ id: string }> }
 ) {
+    let dbSession: mongoose.ClientSession | null = null;
     try {
-        await connectDb()
-        const session = await auth()
-        if (!session || !session.user?.email) {
-            return Response.json({ message: "unauthorized" }, { status: 401 })
+        const authRes = await requireRole(["admin"]);
+        if (authRes.errorResponse) return authRes.errorResponse;
+
+        const vehicleId = (await context.params).id;
+        if (!isValidObjectId(vehicleId)) {
+            return Response.json({ message: "Invalid vehicle ID" }, { status: 400 });
         }
 
-        let role = session.user.role
-        if (role !== "admin") {
-            const dbUser = await User.findOne({ email: session.user.email })
-            if (dbUser) role = dbUser.role
-        }
+        dbSession = await mongoose.startSession();
+        const session = dbSession;
 
-        if (role !== "admin") {
-            return Response.json({ message: "unauthorized" }, { status: 403 })
-        }
-        const vehicleId=(await context.params).id
-        const vehicle=await Vehicle.findById(vehicleId)
+        const outcome = await session.withTransaction(
+            async (): Promise<{ status: number; body: unknown }> => {
+                const vehicle = await Vehicle.findById(vehicleId).session(session);
+                if (!vehicle) {
+                    return { status: 404, body: { message: "Vehicle not found" } };
+                }
 
-        if(!vehicle){
-            return Response.json(
-                {message:"vehicle not found"},
-                {status:400}
-            )
-        }
+                const partner = await User.findById(vehicle.owner).session(session);
+                if (!partner) {
+                    return { status: 404, body: { message: "Partner not found" } };
+                }
 
-        vehicle.status="approved"
-        vehicle.rejectionReason=undefined
-        await vehicle.save()
+                vehicle.status = "approved";
+                vehicle.rejectionReason = undefined;
+                await vehicle.save({ session });
 
-        const partner=await User.findById(vehicle.owner)
-        if(!partner){
-             return Response.json(
-                {message:"partner not found"},
-                {status:400}
-            )
-        }
-        partner.partnerOnBoardingSteps=7
-        await partner.save()
-         return Response.json(
-                vehicle,
-                {status:200}
-            )
+                partner.partnerOnBoardingSteps = 7;
+                await partner.save({ session });
+
+                return { status: 200, body: vehicle };
+            }
+        );
+
+        return Response.json(outcome.body, { status: outcome.status });
     } catch (error) {
-         return Response.json(
-                {message:`vehicle approve error ${error}`},
-                {status:500}
-            )
+        console.error("vehicle approve error:", error);
+        return Response.json(
+            { message: "Failed to approve vehicle" },
+            { status: 500 }
+        );
+    } finally {
+        if (dbSession) {
+            await dbSession.endSession();
+        }
     }
-    
 }

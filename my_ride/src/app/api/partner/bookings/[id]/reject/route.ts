@@ -1,58 +1,64 @@
-import connectDb from "@/lib/db";
+import { emitSocketEvent, isValidObjectId, requireRole } from "@/lib/authGuard";
 import Booking from "@/models/booking.model";
-import axios from "axios";
 import { NextRequest, NextResponse } from "next/server";
 
-export async function GET(
+export async function POST(
     req: NextRequest,
     context: { params: Promise<{ id: string }> }
 ) {
     try {
-        const id = (await context.params).id
-        await connectDb()
-        const booking = await Booking.findById(id)
+        const authRes = await requireRole(["partner"], { approvedPartnerOnly: true });
+        if (authRes.errorResponse) return authRes.errorResponse;
+        const currentDriver = authRes.user;
 
-        if (!booking || booking.bookingStatus !== "requested") {
+        const id = (await context.params).id;
+        if (!isValidObjectId(id)) {
+            return NextResponse.json({ message: "Invalid booking ID" }, { status: 400 });
+        }
+
+        const booking = await Booking.findOneAndUpdate(
+            {
+                _id: id,
+                driver: currentDriver._id,
+                bookingStatus: "requested"
+            },
+            {
+                $set: { bookingStatus: "rejected" }
+            },
+            { new: true }
+        );
+
+        if (!booking) {
             return NextResponse.json(
-                { message: "invalid" },
+                { message: "Booking not found or no longer pending" },
                 { status: 400 }
-            )
+            );
         }
 
-        booking.bookingStatus = "rejected"
-        await booking.save()
+        Promise.allSettled([
+            emitSocketEvent({
+                event: "reject-booking",
+                userId: String(booking.user),
+                data: booking.bookingStatus
+            }),
+            emitSocketEvent({
+                event: "pending-count-update",
+                userId: String(booking.driver),
+                data: { count: 0, bookingId: booking._id, status: "rejected" }
+            }),
+            emitSocketEvent({
+                event: "booking-rejected",
+                userId: String(booking.driver),
+                data: { bookingId: booking._id, status: "rejected" }
+            })
+        ]);
 
-        const socketUrl = process.env.NEXT_PUBLIC_SOCKET_SERVER_URL;
-        if (socketUrl) {
-            Promise.allSettled([
-                axios.post(`${socketUrl}/emit`, {
-                    event: "reject-booking",
-                    userId: String(booking.user),
-                    data: booking.bookingStatus
-                }),
-                axios.post(`${socketUrl}/emit`, {
-                    event: "pending-count-update",
-                    userId: String(booking.driver),
-                    data: { count: 0, bookingId: booking._id, status: "rejected" }
-                }),
-                axios.post(`${socketUrl}/emit`, {
-                    event: "booking-rejected",
-                    userId: String(booking.driver),
-                    data: { bookingId: booking._id, status: "rejected" }
-                })
-            ]).catch((socketErr) => {
-                console.error("Socket emit reject-booking error:", socketErr);
-            });
-        }
-
-        return NextResponse.json(
-            { success: "true" },
-            { status: 200 }
-        )
+        return NextResponse.json({ success: true }, { status: 200 });
     } catch (error) {
+        console.error("reject booking error:", error);
         return NextResponse.json(
-            { message: `reject booking error ${error}` },
+            { message: "Failed to reject booking" },
             { status: 500 }
-        )
+        );
     }
 }

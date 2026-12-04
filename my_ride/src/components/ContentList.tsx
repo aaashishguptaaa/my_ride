@@ -9,7 +9,7 @@ function ContentList({ data, type }: any) {
     console.log(data)
 const handleStartVideoKyc=async (id:any)=>{
     try {
-        const result=await axios.get(`/api/admin/video-kyc/start/${id}`)
+        const result=await axios.post(`/api/admin/video-kyc/start/${id}`)
         window.location.reload()
     } catch (error) {
         console.log(error)
